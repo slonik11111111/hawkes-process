@@ -1,36 +1,25 @@
-# ============================================================================
-# КОНСТАНТЫ
-# ============================================================================
-
 MIN_EVENTS = 250  # Минимум событий для включения юзера
-BETA = 0.995  # Коэффициент экспоненциального взвешивания
+BETA = 0.95  # Коэффициент экспоненциального взвешивания
 N_BOOTSTRAP = 500  # Количество bootstrap путей
-TEST_DAYS = 20  # Количество дней для генерирования путей
-GRADIENT_STEPS_TRAIN = 500  # Количество шагов градиентного спуска 
-GRADIENT_STEPS_BOOTSTRAP = 100  # Количество шагов градиентного спуска
-LEARNING_RATE_TRAIN = 0.01  # Скорость обучения
-LEARNING_RATE_BOOTSTRAP = 0.05  # Скорость обучения
-N_JOBS = -1  # -1 = все ядра, 1 = без параллелизма
+TEST_DAYS = 20  # Количество дней для генерации путей
+MIN_WEIGHT = 0.05 # вес меньше которого не хочется смотреть в лосс функции
+N_JOBS = -1
 
+import math
 
-# ============================================================================
-# ЯЧЕЙКА 1: ЗАГРУЗКА И ПОДГОТОВКА ДАННЫХ
-# ============================================================================
+WINDOW_SIZE = int(math.log(MIN_WEIGHT, BETA)) + 1 # сколько дней брать для обучения
 
 import zipfile
 import pandas as pd
 import numpy as np
 from tqdm import tqdm
 
-# ============================================================================
-# ЯЧЕЙКА 0: ИНИЦИАЛИЗАЦИЯ ЛОГИРОВАНИЯ
-# ============================================================================
 
-LOG_FILE = "validation_log.txt"
+LOG_FILE = "validation_log.txt" # файлик куда будет происходить вывод
 log_file = open(LOG_FILE, 'w', encoding='utf-8')
 
 def log_print(msg=""):
-    """Пишет одновременно в консоль и в файл"""
+    """Обертка над обычным принтом: пишет одновременно в консоль и в файл"""
     print(msg)
     log_file.write(msg + '\n')
     log_file.flush()
@@ -48,7 +37,7 @@ log_print(f"Дата диапазон: {df['event_date'].min()} до {df['event_
 
 
 # ============================================================================
-# ЯЧЕЙКА 2: ФИЛЬТРАЦИЯ ЮЗЕРОВ
+# ФИЛЬТРАЦИЯ ЮЗЕРОВ
 # ============================================================================
 
 total_users = df['user_id'].nunique()
@@ -61,11 +50,11 @@ log_print(f"Юзеров с >= {MIN_EVENTS} событиями: {len(active_user
 
 
 # ============================================================================
-# ЯЧЕЙКА 3: ФУНКЦИЯ ДЛЯ СОЗДАНИЯ ВРЕМЕННОГО РЯДА
+# ФУНКЦИЯ ДЛЯ СОЗДАНИЯ ВРЕМЕННОГО РЯДА
 # ============================================================================
 
 def create_user_timeseries(user_df):
-    """Преобразует данные юзера в временной ряд с заполненными пропусками нулями"""
+    """Преобразует данные юзера во временной ряд с пропусками, заполненными нулями"""
     try:
         user_df = user_df.copy()
         user_df = user_df.dropna(subset=['event_date', 'searches'])
@@ -83,7 +72,7 @@ def create_user_timeseries(user_df):
 
 
 # ============================================================================
-# ЯЧЕЙКА 4: СОЗДАНИЕ TIMESERIES ДЛЯ ВСЕХ ЮЗЕРОВ
+# СОЗДАНИЕ TIMESERIES ДЛЯ ВСЕХ ЮЗЕРОВ
 # ============================================================================
 
 log_print("\nСоздаю временные ряды...")
@@ -106,7 +95,7 @@ log_print(f"Успешно создано: {len(timeseries_data)} временн
 
 
 # ============================================================================
-# ЯЧЕЙКА 5: ONLINE LEARNING С ГРАДИЕНТНЫМ СПУСКОМ
+# ONLINE LEARNING С ГРАДИЕНТНЫМ СПУСКОМ
 # ============================================================================
 
 def fit_poisson_hawkes_online(timeseries, mu_init=None, alpha_init=None):
@@ -120,12 +109,10 @@ def fit_poisson_hawkes_online(timeseries, mu_init=None, alpha_init=None):
     Returns: dict с параметрами
     """
     
-    window_size = max(int(1 / (1 - BETA)), 5)
-    
-    if len(timeseries) < window_size:
+    if len(timeseries) < WINDOW_SIZE:
         window = timeseries
     else:
-        window = timeseries[-window_size:]
+        window = timeseries[-WINDOW_SIZE:]
     
     n = len(window)
     
@@ -134,7 +121,7 @@ def fit_poisson_hawkes_online(timeseries, mu_init=None, alpha_init=None):
     alpha = 0.0 if alpha_init is None else alpha_init
     
     if n < 2:
-        return {'mu': mu, 'alpha': alpha, 'window_size': window_size}
+        return {'mu': mu, 'alpha': alpha}
     
     # Определяем objective function (логарифмическое правдоподобие Пуассона)
     def objective(params):
@@ -148,9 +135,7 @@ def fit_poisson_hawkes_online(timeseries, mu_init=None, alpha_init=None):
                 lambda_t = mu_param + alpha_param * window[t - 1]
             
             lambda_t = max(lambda_t, 1e-6)
-            
-            # Отрицательное логарифмическое правдоподобие (минимизируем!)
-            loss -= window[t] * np.log(lambda_t) - lambda_t
+            loss -= (window[t] * np.log(lambda_t) - lambda_t) * (BETA ** (n - t - 1))
         
         return loss
     
@@ -161,13 +146,12 @@ def fit_poisson_hawkes_online(timeseries, mu_init=None, alpha_init=None):
         fun=objective,
         x0=[mu, alpha],
         method='L-BFGS-B',
-        bounds=[(0.01, 1000), (-0.99, 0.99)],
+        bounds=[(0.005, 100), (-0.99, 0.99)],
     )
     
     return {
         'mu': result.x[0],
-        'alpha': result.x[1],
-        'window_size': window_size
+        'alpha': result.x[1]
     }
 
 
@@ -180,15 +164,16 @@ def compute_timeseries_stats(timeseries):
     
     # Считаем автокорреляцию lag-1
     if len(ts) < 2:
-        autocorr_lag1 = np.nan
+        stats['autocorr_lag1'] = np.nan
     else:
-        mean_ts = ts.mean()
-        c0 = np.mean((ts - mean_ts) ** 2)  # variance
-        c1 = np.mean((ts[:-1] - mean_ts) * (ts[1:] - mean_ts))  # covariance lag-1
-        if c0 < 1e-10:
-            autocorr_lag1 = np.nan
+        std1 = np.std(ts[:-1])
+        std2 = np.std(ts[1:])
+        if std1 == 0 and std2 == 0:
+            autocorr_lag1 = 1.0
+        elif std1 == 0 or std2 == 0:
+            autocorr_lag1 = 0.0
         else:
-            autocorr_lag1 = c1 / c0
+            autocorr_lag1 = np.corrcoef(ts[:-1], ts[1:])[0, 1]
     
     stats = {
         'mean': np.mean(ts),
@@ -197,13 +182,12 @@ def compute_timeseries_stats(timeseries):
         'max': np.max(ts),
         'median': np.median(ts),
         'autocorr_lag1': autocorr_lag1,
-        'p_nonzero': np.mean(ts > 0)
     }
     
     return stats
 
 # ============================================================================
-# ЯЧЕЙКА 5B: ИМПОРТ ДЛЯ ПАРАЛЛЕЛИЗМА
+# ИМПОРТ ДЛЯ ПАРАЛЛЕЛИЗМА
 # ============================================================================
 
 try:
@@ -216,7 +200,7 @@ except ImportError:
 
 
 # ============================================================================
-# ЯЧЕЙКА 6: BOOTSTRAP С ПРАВИЛЬНЫМ ФИТИРОВАНИЕМ
+# BOOTSTRAP
 # ============================================================================
 
 def bootstrap_with_online_fit(user_id, timeseries_train):
@@ -237,7 +221,7 @@ def bootstrap_with_online_fit(user_id, timeseries_train):
 
     mu_init = None 
     alpha_init = None 
-    window_len = max(int(1 / (1 - BETA)), 5)
+    window_len = WINDOW_SIZE
     
     # Online learning на тренировочной части
     for i in range(0, len(timeseries_train) - window_len):
@@ -253,7 +237,7 @@ def bootstrap_with_online_fit(user_id, timeseries_train):
     final_mu = mu_init
     final_alpha = alpha_init
     
-    # Bootstrap генерирование
+    # Bootstrap генерация
     bootstrap_params = np.zeros((N_BOOTSTRAP, 2))
     bootstrap_stats_list = []
     
@@ -282,7 +266,7 @@ def bootstrap_with_online_fit(user_id, timeseries_train):
             new_mu = new_params['mu']
             new_alpha = new_params['alpha']
         
-        # Берём последние TEST_DAYS дней (генерированный блок)
+        # Берём последние TEST_DAYS дней
         generated_block = combined[-TEST_DAYS:]
         
         # Считаем статистики для этого блока
@@ -298,7 +282,7 @@ def bootstrap_with_online_fit(user_id, timeseries_train):
     return (user_id, final_mu, final_alpha, bootstrap_stats_list, bootstrap_params)
 
 # ============================================================================
-# ЯЧЕЙКА 7: ОСНОВНОЙ ЦИКЛ - ФИТИРОВАНИЕ И BOOTSTRAP
+# ОСНОВНОЙ ЦИКЛ - ОБУЧЕНИЕ И BOOTSTRAP
 # ============================================================================
 
 log_print(f"\nПодготавливаю данные для bootstrap...")
@@ -313,8 +297,6 @@ for user_id in timeseries_data.keys():
 
 log_print(f"Юзеров для обработки: {len(tasks)}")
 log_print(f"Параметры: beta={BETA}")
-log_print(f"  Train: gradient_steps={GRADIENT_STEPS_TRAIN}, learning_rate={LEARNING_RATE_TRAIN}")
-log_print(f"  Bootstrap: gradient_steps={GRADIENT_STEPS_BOOTSTRAP}, learning_rate={LEARNING_RATE_BOOTSTRAP}\n")
 
 # Параллельное выполнение bootstrap
 if PARALLEL_AVAILABLE and N_JOBS != 1:
@@ -332,7 +314,7 @@ else:
 
 
 # ============================================================================
-# ЯЧЕЙКА 8: ОБРАБОТКА BOOTSTRAP РЕЗУЛЬТАТОВ ДЛЯ ALPHA
+# ОБРАБОТКА BOOTSTRAP РЕЗУЛЬТАТОВ ДЛЯ ALPHA
 # ============================================================================
 
 log_print("\nОбработка результатов bootstrap для alpha...")
@@ -345,8 +327,6 @@ for user_id, final_mu, final_alpha, bootstrap_stats_list, bootstrap_params in tq
     
     ci_low = np.percentile(alpha_after_values, 2.5)
     ci_high = np.percentile(alpha_after_values, 97.5)
-    ci_mid = (ci_low + ci_high) / 2
-    ci_width = ci_high - ci_low
     
     # Позиция интервала относительно нуля
     if ci_low <= 0 <= ci_high:
@@ -359,14 +339,9 @@ for user_id, final_mu, final_alpha, bootstrap_stats_list, bootstrap_params in tq
     interval_stats[user_id] = {
         'ci_low': ci_low,
         'ci_high': ci_high,
-        'ci_mid': ci_mid,
-        'ci_width': ci_width,
         'position': position
     }
 
-# ============================================================================
-# ЯЧЕЙКА 10: СТАТИСТИКА ПО ИНТЕРВАЛАМ (ГЛАВНЫЙ РЕЗУЛЬТАТ)
-# ============================================================================
 
 log_print("\n" + "="*70)
 log_print("СТАТИСТИКА ДОВЕРИТЕЛЬНЫХ ИНТЕРВАЛОВ")
@@ -386,11 +361,11 @@ log_print(f"  → Интервал справа от 0 (α > 0): {right_of_zero}
 
 
 # ============================================================================
-# ЯЧЕЙКА 11A: ПРОВЕРКА РОБАСТНОСТИ - ЮЗЕРЫ С α < 0 (LEFT_OF_ZERO)
+# РЕФИТИМ ЮЗЕРОВ С АЛЬФА ЛЕВЕЕ НУЛЯ
 # ============================================================================
 
 log_print("\n" + "="*70)
-log_print("ПРОВЕРКА РОБАСТНОСТИ: ЮЗЕРЫ С α < 0")
+log_print("Повторное обучение: ЮЗЕРЫ С α < 0")
 log_print("="*70)
 
 # Юзеры, для которых alpha значимо ОТРИЦАТЕЛЬНЫЙ
@@ -438,8 +413,6 @@ if len(left_users) > 0:
         refit_stats_left[user_id] = {
             'ci_low': ci_low,
             'ci_high': ci_high,
-            'ci_mid': (ci_low + ci_high) / 2,
-            'ci_width': ci_high - ci_low,
             'position': position
         }
     
@@ -460,7 +433,7 @@ if len(left_users) > 0:
     log_print(f"  → Интервал справа от 0 (α > 0): {right_of_zero} ({100*right_of_zero/total:.1f}%)")
 
 # ============================================================================
-# ЯЧЕЙКА 11B: ПРОВЕРКА РОБАСТНОСТИ - ЮЗЕРЫ С α > 0 (RIGHT_OF_ZERO)
+# РЕФИТИМ ЮЗЕРОВ С АЛЬФА ПРАВЕЕ НУЛЯ
 # ============================================================================
 
 log_print("\n\n" + "="*70)
@@ -512,8 +485,6 @@ if len(right_users) > 0:
         refit_stats_right[user_id] = {
             'ci_low': ci_low,
             'ci_high': ci_high,
-            'ci_mid': (ci_low + ci_high) / 2,
-            'ci_width': ci_high - ci_low,
             'position': position
         }
     
@@ -535,21 +506,20 @@ if len(right_users) > 0:
 
 
 # ============================================================================
-# ЯЧЕЙКА 12: ВАЛИДАЦИЯ МОДЕЛИ (POSTERIOR PREDICTIVE CHECK)
+# ДОВЕРИТЕЛЬНЫЕ ИНТЕРВАЛЫ ДЛЯ НАСЧИТАННЫХ СТАТИСТИК
 # ============================================================================
 
 log_print("\n" + "="*70)
 log_print("ВАЛИДАЦИЯ МОДЕЛИ")
 log_print("="*70)
 
-def validate_single_user(user_id, timeseries_full, final_mu, final_alpha, bootstrap_stats_list, bootstrap_params):
+def validate_single_user(user_id, timeseries_full, bootstrap_stats_list, bootstrap_params):
     """
     Валидирует модель для одного юзера
     
     Parameters:
     - user_id: идентификатор юзера
     - timeseries_full: полный временной ряд
-    - final_mu, final_alpha: фиттированные параметры (из тренировочной части)
     - bootstrap_stats_list: список статистик из N_BOOTSTRAP генераций
     
     Returns: dict с результатами валидации или None
@@ -567,7 +537,7 @@ def validate_single_user(user_id, timeseries_full, final_mu, final_alpha, bootst
     # Для каждой статистики считаем 95% интервал из bootstrap
     coverage_results = {}
     
-    stat_names = ['mean', 'std', 'min', 'max', 'autocorr_lag1', 'p_nonzero']
+    stat_names = ['mean', 'std', 'min', 'max', 'autocorr_lag1']
     
     for stat_name in stat_names:
         # Собираем значения из bootstrap генераций
@@ -606,40 +576,40 @@ for user_id, final_mu, final_alpha, bootstrap_stats_list, bootstrap_params in re
     if user_id in timeseries_data:
         ts_full = timeseries_data[user_id]['timeseries']
         if len(ts_full) > TEST_DAYS:
-            validation_tasks.append((user_id, ts_full, final_mu, final_alpha, bootstrap_stats_list, bootstrap_params))
+            validation_tasks.append((user_id, ts_full, bootstrap_stats_list, bootstrap_params))
 
 log_print(f"Юзеров для валидации: {len(validation_tasks)}")
 
 # Функция-обертка для параллельной обработки
-def validate_user_wrapper(user_id, ts_full, mu, alpha, stats_list, params):
-    return validate_single_user(user_id, ts_full, mu, alpha, stats_list, params)
+def validate_user_wrapper(user_id, ts_full, stats_list, params):
+    return validate_single_user(user_id, ts_full, stats_list, params)
 
 # Запускаем валидацию
 log_print(f"\nЗапускаю валидацию...\n")
 
 if PARALLEL_AVAILABLE and N_JOBS != 1:
     validation_results = Parallel(n_jobs=N_JOBS, verbose=0)(
-        delayed(validate_user_wrapper)(user_id, ts_full, mu, alpha, stats_list, params)
-        for user_id, ts_full, mu, alpha, stats_list, params in validation_tasks
+        delayed(validate_user_wrapper)(user_id, ts_full, stats_list, params)
+        for user_id, ts_full, stats_list, params in validation_tasks
     )
 else:
     validation_results = []
-    for user_id, ts_full, mu, alpha, stats_list, params in tqdm(validation_tasks, desc="Валидация"):
-        result = validate_single_user(user_id, ts_full, mu, alpha, stats_list, params)
+    for user_id, ts_full, stats_list, params in tqdm(validation_tasks, desc="Валидация"):
+        result = validate_single_user(user_id, ts_full, stats_list, params)
         validation_results.append(result)
 
 # Фильтруем None результаты
 valid_results = [r for r in validation_results if r is not None]
 
 # ============================================================================
-# ЯЧЕЙКА 13: ВЫВОД РЕЗУЛЬТАТОВ ВАЛИДАЦИИ
+# ВЫВОД РЕЗУЛЬТАТОВ ВАЛИДАЦИИ
 # ============================================================================
 
 log_print("\n" + "="*70)
 log_print("РЕЗУЛЬТАТЫ")
 log_print("="*70 + "\n")
 
-stat_names_to_report = ['mean', 'std', 'min', 'max', 'autocorr_lag1', 'p_nonzero', 'alpha']
+stat_names_to_report = ['mean', 'std', 'min', 'max', 'autocorr_lag1', 'alpha']
 
 for stat_name in stat_names_to_report:
     covered = sum(1 for r in valid_results if r[stat_name])
